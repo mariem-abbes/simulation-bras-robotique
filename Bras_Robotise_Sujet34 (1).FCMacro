@@ -1,0 +1,952 @@
+# -*- coding: utf-8 -*-
+"""
+=====================================================================
+ BRAS_ROBOTISE_SUJET34.FCMacro  --  FreeCAD 1.1  (Phase 6 - prefabrication virtuelle)
+ Mini-projet ENET'Com 1GII - Sujet 34 : commande en position d'un bras robotise
+ Arij Louati, Mariem Abbes, Doua Arous
+=====================================================================
+ Modele 3D parametrique d'un bras a 1 ddl construit a partir des phases 1 a 5 :
+   - Phase 2 : alimentation 12 V, PID + anti-windup + compensation de gravite
+   - Phase 3 : moteur CC (R, L, Kt, Ke, Jm, f), reducteur N = 50, bras l = 0,2 m
+   - Phase 4 : couple perturbateur Td = 0,15 N.m, consigne 45 deg
+   - Phase 5 : plan vertical (terme m.g.l.cos(theta)), butees 0 -> 150 deg, essais E1..E4
+
+ CONVENTIONS
+   - Unites : mm (CAO), le calcul physique est fait en SI.
+   - Origine : dessus du plateau, sous l'axe de rotation. Axe de rotation = parallele a Y,
+     situe en (x = 0, z = H_AXE). Gravite = -Z.
+   - theta = angle du bras mesure depuis l'horizontale (+X), positif vers le haut (+Z).
+     theta = 0 : bras horizontal ; theta = 90 : bras vertical (coherent avec cos(theta) de la Phase 5).
+
+ CONTENU PHASE 6 : modele 3D, vue eclatee, cotes, enveloppe de travail, schema electrique
+   d'architecture (plan XZ a gauche de la scene), plan 2D TechDraw, tableurs (coherence des
+   phases, BOM, assemblage / fabrication / securite / recette), exports STEP, CSV et SVG.
+
+ UTILISATION : Macro > Macros... > Bras_Robotise_Sujet34 > Execute
+   Le document est enregistre dans le dossier utilisateur (OUT_DIR) avec exports STEP.
+   Tout le dimensionnement est pilote par la section 1 (PARAMETRES).
+=====================================================================
+"""
+import math
+import os
+import time
+
+import FreeCAD as App
+import Part
+from FreeCAD import Vector, Placement, Rotation
+
+GUI = App.GuiUp
+if GUI:
+    import FreeCADGui as Gui
+
+# =====================================================================
+# 1. PARAMETRES  (modifier ici uniquement)
+# =====================================================================
+# ---- Modele physique (Phases 2 a 5) -----------------------------------
+G = 9.81                 # m/s2
+R_IND = 2.0              # ohm      Phase 3
+L_IND = 1.0e-3           # H        Phase 3
+KT = 0.05                # N.m/A    Phase 3 (Kt = Ke)
+KE = 0.05                # V/(rad/s)
+JM = 1.0e-5              # kg.m2    inertie rotor, Phase 3
+F_VIS = 1.0e-5           # N.m.s    frottement visqueux cote moteur, Phase 3
+N_RED = 50.0             # rapport du reducteur, Phase 3
+U_MAX = 12.0             # V        saturation / driver, Phase 2
+ETA_RED = 0.70           # rendement du reducteur (estimation catalogue, a confirmer)
+THETA_MIN = 0.0          # deg      course utile, Phase 5
+THETA_MAX = 150.0        # deg      butee haute, Phase 5
+STOP_MARGIN = 5.0        # deg      butee mecanique au-dela de la course utile
+THETA_INIT = 60.0        # deg      pose affichee (consigne E1 de la Phase 5)
+TD_PHASE4 = 0.15         # N.m      couple perturbateur, Phase 4
+ENC_CPR_MOTOR = 64       # comptages/tour moteur (quadrature x4), a confirmer avec la reference
+PH3_M = 0.2              # kg       masse du bras idealise, Phase 3
+PH3_L = 0.2              # m        longueur du bras idealise, Phase 3
+GAINS = [("G1 (PD, sans I)", 10.0, 0.0, 0.5),
+         ("G2 (PID modere)", 20.0, 5.0, 1.0),
+         ("G3 (PID raide)", 40.0, 20.0, 2.0),
+         ("G4 (peu amorti)", 40.0, 5.0, 0.2)]   # (nom, Kp, Ki, Kd) Phase 5
+
+# ---- Geometrie (mm) ---------------------------------------------------
+H_AXE = 75.0             # hauteur de l'axe au-dessus du plateau
+L_ARM = 200.0            # axe -> extremite des doigts (= l de la Phase 3)
+GAP = 40.0               # entre-plaques (jeu entre supports A et B)
+PL_T = 8.0               # epaisseur des supports
+PL_R = 55.0              # rayon des supports (arrondi superieur)
+SHAFT_R = 4.0            # arbre D8
+TUBE_W, TUBE_H, TUBE_E = 16.0, 24.0, 2.5   # profile 24 x 16, paroi 2,5
+TUBE_X0, TUBE_X1 = 14.0, 140.0
+TOOL_X1 = 184.0          # fin du support outil, puis doigts jusqu'a L_ARM
+HUB_R, HUB_W, HUB_LEN = 15.0, 20.0, 26.0
+R_STOP = 48.0            # rayon d'implantation des axes de butee
+PIN_CORE, PIN_R = 4.0, 5.0   # axe D8 + manchon caoutchouc D10
+RHO_AL, RHO_ST = 2.70, 7.85  # g/cm3
+
+OUT_DIR = os.path.expanduser("~")
+DOC_NAME = "Bras_Robotise_Sujet34"
+EXPORT_FILES = True
+ANIMATE = True           # petite animation 0 -> 150 -> THETA_INIT a la fin (interface graphique)
+
+# =====================================================================
+# 2. OUTILS GEOMETRIQUES
+# =====================================================================
+def info(msg):
+    App.Console.PrintMessage(str(msg) + "\n")
+
+
+def warn(msg):
+    App.Console.PrintWarning("[!] " + str(msg) + "\n")
+
+
+def rgb(c):
+    return (c[0] / 255.0, c[1] / 255.0, c[2] / 255.0)
+
+
+def box(x0, x1, y0, y1, z0, z1):
+    return Part.makeBox(x1 - x0, y1 - y0, z1 - z0, Vector(x0, y0, z0))
+
+
+def cylY(r, y0, y1, x=0.0, z=0.0):
+    return Part.makeCylinder(r, y1 - y0, Vector(x, y0, z), Vector(0, 1, 0))
+
+
+def cylZ(r, z0, z1, x=0.0, y=0.0):
+    return Part.makeCylinder(r, z1 - z0, Vector(x, y, z0), Vector(0, 0, 1))
+
+
+def moved(shape, vec):
+    s = shape.copy()
+    s.translate(Vector(vec[0], vec[1], vec[2]))
+    return s
+
+
+def rotated(shape, axis, angle, base=None):
+    s = shape.copy()
+    s.rotate(base if base is not None else Vector(0, 0, 0), axis, angle)
+    return s
+
+
+def rot_theta(shape, theta_deg):
+    """Rotation d'angle theta autour de l'axe du bras (origine locale), +X vers +Z."""
+    return rotated(shape, Vector(0, -1, 0), theta_deg)
+
+
+def clean(shape):
+    try:
+        return shape.removeSplitter()
+    except Exception:
+        return shape
+
+
+def fuse(*shapes):
+    s = shapes[0]
+    for t in shapes[1:]:
+        s = s.fuse(t)
+    return clean(s)
+
+
+def prism_xz(pts, y0, y1):
+    """Prisme dont le profil (x, z) est un polygone ferme, extrude de y0 a y1."""
+    vecs = [Vector(x, y0, z) for (x, z) in pts]
+    vecs.append(Vector(pts[0][0], y0, pts[0][1]))
+    face = Part.Face(Part.makePolygon(vecs))
+    return face.extrude(Vector(0, y1 - y0, 0))
+
+
+def sector_xz(r_in, r_out, a0, a1, y_hi, thickness):
+    """Secteur annulaire dans le plan XZ (axe de rotation = origine), angles de a0 a a1
+    en degres depuis +X vers +Z. Occupe y dans [y_hi - thickness, y_hi]."""
+    sec = Part.makeCylinder(r_out, thickness, Vector(0, 0, 0), Vector(0, 0, 1), a1 - a0)
+    if r_in > 0:
+        hole = Part.makeCylinder(r_in, thickness + 2.0, Vector(0, 0, -1.0), Vector(0, 0, 1))
+        sec = sec.cut(hole)
+    sec = rotated(sec, Vector(0, 0, 1), a0)        # angle de depart
+    sec = rotated(sec, Vector(1, 0, 0), 90.0)      # XY local -> XZ global, z local -> -y
+    return moved(sec, (0, y_hi, 0))                # -> y in [y_hi - thickness, y_hi]
+
+
+# =====================================================================
+# 3. CALCULS PREALABLES (butees)
+# =====================================================================
+ALPHA = math.degrees(math.asin((TUBE_H / 2.0 + PIN_R) / R_STOP))   # contact tube / manchon
+TH_LOW = THETA_MIN - STOP_MARGIN
+TH_HIGH = THETA_MAX + STOP_MARGIN
+PHI_LOW = TH_LOW - ALPHA      # position angulaire de l'axe de la butee basse (sous le bras)
+PHI_HIGH = TH_HIGH + ALPHA    # position angulaire de l'axe de la butee haute (au-dessus)
+PIN_LOW = (R_STOP * math.cos(math.radians(PHI_LOW)), R_STOP * math.sin(math.radians(PHI_LOW)))
+PIN_HIGH = (R_STOP * math.cos(math.radians(PHI_HIGH)), R_STOP * math.sin(math.radians(PHI_HIGH)))
+
+# couleurs
+NAVY = (15, 44, 89)
+ORANGE = (255, 107, 0)
+SKY = (0, 169, 255)
+GRAPH = (45, 55, 72)
+BLACK = (28, 28, 32)
+SILVER = (190, 195, 205)
+DARKMETAL = (85, 92, 104)
+RED = (205, 20, 30)
+YELLOW = (240, 190, 20)
+GREEN = (30, 150, 70)
+WHITE = (245, 245, 245)
+PCB = (0, 105, 60)
+PCB2 = (20, 60, 130)
+BASECOL = (38, 42, 50)
+
+# =====================================================================
+# 4. REGISTRE DES PIECES
+# =====================================================================
+PARTS = []
+
+
+def reg(name, label, shape, color, group, rho=None, kind="box", transp=0,
+        explode=(0, 0, 0)):
+    """group = 'static' (repere global) ou 'arm' (repere local de l'axe, theta = 0)."""
+    PARTS.append(dict(name=name, label=label, shape=shape, color=color, group=group,
+                      rho=rho, kind=kind, transp=transp, explode=explode))
+
+
+# ---------- 4.1 Structure fixe ------------------------------------------------
+# Plateau de base (origine au-dessus du plateau)
+base = box(-90, 140, -50, 130, -10, 0)
+try:
+    vedges = [e for e in base.Edges
+              if abs(e.BoundBox.ZLength - 10.0) < 1e-6 and e.BoundBox.XLength < 1e-6
+              and e.BoundBox.YLength < 1e-6]
+    base = base.makeFillet(8.0, vedges)
+except Exception as ex:
+    warn("Arrondi du plateau ignore : %s" % ex)
+for (hx, hy) in [(-78, -38), (128, -38), (-78, 118), (128, 118)]:
+    base = base.cut(cylZ(2.75, -11, 1, hx, hy))
+reg("Plateau_base", "Plateau de base (Al 6061, 230x180x10)", base, BASECOL, "static")
+
+feet = Part.makeCompound([cylZ(9, -14, -10, fx, fy)
+                          for (fx, fy) in [(-70, -30), (120, -30), (-70, 110), (120, 110)]])
+reg("Pieds_caoutchouc", "Pieds caoutchouc (x4)", feet, BLACK, "static", explode=(0, 0, -35))
+
+
+# Supports (plaques) A (cote moteur, y>0) et B (cote palier, y<0)
+def make_plate(y0, y1):
+    p = box(-PL_R, PL_R, y0, y1, 0, H_AXE).fuse(cylY(PL_R, y0, y1, 0, H_AXE))
+    return clean(p)
+
+
+YA0, YA1 = GAP / 2.0, GAP / 2.0 + PL_T          # 20 .. 28
+YB0, YB1 = -GAP / 2.0 - PL_T, -GAP / 2.0        # -28 .. -20
+
+plateA = make_plate(YA0, YA1)
+plateA = plateA.cut(cylY(6.2, YA0 - 1, YA1 + 1, 0, H_AXE))               # centrage reducteur D12
+for i in range(6):                                                     # 6 x M3 sur D31
+    a = math.radians(60.0 * i)
+    plateA = plateA.cut(cylY(1.7, YA0 - 1, YA1 + 1, 15.5 * math.cos(a), H_AXE + 15.5 * math.sin(a)))
+plateB = make_plate(YB0, YB1)
+plateB = plateB.cut(cylY(11.0, YB0 - 1, YB1 + 1, 0, H_AXE))              # logement roulement 608
+for (px, pz) in (PIN_LOW, PIN_HIGH):                                     # trous des axes de butee
+    plateA = plateA.cut(cylY(PIN_CORE, YA0 - 1, YA1 + 1, px, H_AXE + pz))
+    plateB = plateB.cut(cylY(PIN_CORE, YB0 - 1, YB1 + 1, px, H_AXE + pz))
+reg("Support_A", "Support A - cote moteur (Al, 110x8)", plateA, NAVY, "static", explode=(0, 40, 60))
+reg("Support_B", "Support B - cote palier (Al, 110x8)", plateB, NAVY, "static", explode=(0, -40, 60))
+
+# Roulement 608 (8 x 22 x 7) dans le support B
+yb0, yb1 = -27.5, -20.5
+bearing = Part.makeCompound([
+    cylY(11.0, yb0, yb1, 0, H_AXE).cut(cylY(9.2, yb0 - 1, yb1 + 1, 0, H_AXE)),
+    cylY(6.0, yb0, yb1, 0, H_AXE).cut(cylY(SHAFT_R, yb0 - 1, yb1 + 1, 0, H_AXE)),
+    cylY(9.2, yb0, yb0 + 0.8, 0, H_AXE).cut(cylY(6.0, yb0 - 1, yb1 + 1, 0, H_AXE)),
+    cylY(9.2, yb1 - 0.8, yb1, 0, H_AXE).cut(cylY(6.0, yb0 - 1, yb1 + 1, 0, H_AXE)),
+])
+reg("Roulement_608", "Roulement 608-2Z (8x22x7)", bearing, SILVER, "static", explode=(0, -85, 60))
+
+# Butees : axe D8 (acier) + manchon caoutchouc D10
+pin_low = cylY(PIN_CORE, YB0, YA1, PIN_LOW[0], H_AXE + PIN_LOW[1])
+pin_high = cylY(PIN_CORE, YB0, YA1, PIN_HIGH[0], H_AXE + PIN_HIGH[1])
+sleeve_low = cylY(PIN_R, -GAP / 2.0 + 2, GAP / 2.0 - 2, PIN_LOW[0], H_AXE + PIN_LOW[1]) \
+    .cut(cylY(PIN_CORE, -GAP, GAP, PIN_LOW[0], H_AXE + PIN_LOW[1]))
+sleeve_high = cylY(PIN_R, -GAP / 2.0 + 2, GAP / 2.0 - 2, PIN_HIGH[0], H_AXE + PIN_HIGH[1]) \
+    .cut(cylY(PIN_CORE, -GAP, GAP, PIN_HIGH[0], H_AXE + PIN_HIGH[1]))
+reg("Axe_butee_basse", "Axe de butee basse D8", pin_low, DARKMETAL, "static", explode=(110, 0, 0))
+reg("Axe_butee_haute", "Axe de butee haute D8", pin_high, DARKMETAL, "static", explode=(-110, 0, 0))
+reg("Manchon_butee_basse", "Manchon caoutchouc butee basse", sleeve_low, BLACK, "static", explode=(110, 0, 0))
+reg("Manchon_butee_haute", "Manchon caoutchouc butee haute", sleeve_high, BLACK, "static", explode=(-110, 0, 0))
+
+# Motoreducteur (type 37D, 12 V, 50:1) + codeur magnetique
+gearbox = cylY(18.5, 28, 58, 0, H_AXE)
+try:
+    ch = [e for e in gearbox.Edges if abs(e.BoundBox.YMin - 28) < 1e-6 and e.BoundBox.YLength < 1e-6]
+    gearbox = gearbox.makeChamfer(1.5, ch)
+except Exception as ex:
+    warn("Chanfrein reducteur ignore : %s" % ex)
+boss = cylY(6.0, 22, 28, 0, H_AXE)
+gearbox = fuse(gearbox, boss).cut(cylY(SHAFT_R, 21, 28, 0, H_AXE))
+reg("Reducteur", "Reducteur planetaire N = 50 (D37)", gearbox, SILVER, "static", explode=(0, 90, 60))
+reg("Moteur_CC", "Moteur CC 12 V (Kt = 0,05 N.m/A)", cylY(18.5, 58, 104, 0, H_AXE), DARKMETAL,
+    "static", explode=(0, 140, 60))
+reg("Codeur_carte", "Codeur magnetique - carte", cylY(16.0, 104, 108, 0, H_AXE), PCB, "static",
+    explode=(0, 185, 60))
+reg("Codeur_capot", "Codeur - capot + connecteur",
+    fuse(cylY(17.0, 108, 114, 0, H_AXE), box(-9, 9, 114, 122, H_AXE - 4, H_AXE + 6)), BLACK,
+    "static", explode=(0, 185, 60))
+
+m3 = []
+for i in range(6):
+    a = math.radians(60.0 * i)
+    cx, cz = 15.5 * math.cos(a), H_AXE + 15.5 * math.sin(a)
+    m3.append(cylY(2.8, 17.6, 20.0, cx, cz))     # tete
+    m3.append(cylY(1.5, 20.0, 36.0, cx, cz))     # corps
+reg("Vis_M3_x6", "Vis M3x16 fixation reducteur (x6)", Part.makeCompound(m3), DARKMETAL, "static",
+    explode=(0, 70, 60))
+
+# Berceau + collier moteur
+saddle = box(-28, 28, 70, 86, 0, H_AXE).cut(cylY(18.7, 69, 87, 0, H_AXE))
+strap = box(-28, 28, 70, 86, H_AXE, H_AXE + 24).cut(cylY(18.7, 69, 87, 0, H_AXE))
+reg("Berceau_moteur", "Berceau moteur (Al)", saddle, GRAPH, "static")
+reg("Collier_moteur", "Collier moteur (Al)", strap, GRAPH, "static", explode=(0, 0, 60))
+sc = []
+for sx in (-23.5, 23.5):
+    sc.append(cylZ(2.0, H_AXE - 8, H_AXE + 24, sx, 78))
+    sc.append(cylZ(3.5, H_AXE + 24, H_AXE + 28, sx, 78))
+reg("Vis_collier_M4", "Vis M4 collier moteur (x2)", Part.makeCompound(sc), DARKMETAL, "static",
+    explode=(0, 0, 85))
+
+# Boitier electronique (pont en H, microcontroleur, protections)
+BX0, BX1, BY0, BY1, BZ1 = 62.0, 132.0, -45.0, 15.0, 28.0
+ebox = box(BX0, BX1, BY0, BY1, 0, BZ1).cut(box(BX0 + 2, BX1 - 2, BY0 + 2, BY1 - 2, 2, BZ1 + 1))
+reg("Boitier_elec", "Boitier electronique 70x60x30 (ABS)", ebox, (70, 76, 88), "static")
+reg("Couvercle_boitier", "Couvercle du boitier (transparent)", box(BX0, BX1, BY0, BY1, BZ1, BZ1 + 2),
+    (180, 200, 220), "static", transp=75, explode=(0, 0, 90))
+reg("Carte_pont_H", "Carte pont en H (type BTS7960)", box(69, 114, -40, 0, 6, 7.6), PCB, "static",
+    explode=(0, 0, 20))
+fins = [box(76, 110, -37, -7, 7.6, 10.6)]
+for i in range(9):
+    fx = 76 + 4 * i
+    fins.append(box(fx, fx + 2, -37, -7, 10.6, 22))
+reg("Radiateur", "Radiateur aluminium", Part.makeCompound(fins), SILVER, "static", explode=(0, 0, 34))
+standoffs = Part.makeCompound([cylZ(2.0, 2, 24, sx, sy)
+                               for (sx, sy) in [(71, -36), (117, -36), (71, -8), (117, -8)]])
+reg("Entretoises", "Entretoises M3 (x4)", standoffs, (200, 160, 70), "static",
+    explode=(0, 0, 10))
+reg("Carte_controleur", "Carte microcontroleur (type Nucleo/Arduino)",
+    fuse(box(69, 119, -38, -6, 24, 25.6), box(88, 100, -28, -16, 25.6, 27.0),
+         box(66, 76, -26, -16, 25.6, 27.6)), PCB2, "static", explode=(0, 0, 60))
+estop = Part.makeCompound([cylY(11.0, -47, -43, 100, 17),
+                           cylY(15.0, -49, -47, 100, 17),
+                           cylY(13.0, -62, -49, 100, 17)])
+reg("Arret_urgence", "Arret d'urgence D22 (coup de poing)", estop, RED, "static", explode=(0, -40, 0))
+reg("Porte_fusible", "Porte-fusible 5 A temporise + bornier 12 V",
+    Part.makeCompound([cylY(6.0, 15, 27, 80, 14), box(100, 122, 15, 24, 6, 20)]), GREEN, "static",
+    explode=(0, 40, 0))
+
+# Echelle graduee sur le support B (face exterieure y = -28)
+y_face = YB0
+band_ok = moved(sector_xz(30.0, 36.0, THETA_MIN, THETA_MAX, y_face, 0.6), (0, 0, H_AXE))
+band_stop = moved(Part.makeCompound([
+    sector_xz(30.0, 36.0, TH_LOW, THETA_MIN, y_face, 0.6),
+    sector_xz(30.0, 36.0, THETA_MAX, TH_HIGH, y_face, 0.6)]), (0, 0, H_AXE))
+ticks, ticks_main = [], []
+for a in range(int(THETA_MIN), int(THETA_MAX) + 1, 5):
+    major = (a % 10 == 0)
+    L1 = 44.0 if major else 41.0
+    hw = 0.7 if major else 0.5
+    t = box(38.0, L1, y_face - 0.6, y_face, -hw, hw)
+    t = moved(rot_theta(t, a), (0, 0, H_AXE))
+    (ticks_main if a in (0, 60, 150) else ticks).append(t)
+reg("Echelle_zone_utile", "Echelle - zone utile 0-150 deg", band_ok, GREEN, "static", explode=(0, -40, 60))
+reg("Echelle_zone_butee", "Echelle - zones de butee", band_stop, RED, "static", explode=(0, -40, 60))
+reg("Echelle_graduations", "Echelle - graduations tous les 5 deg", Part.makeCompound(ticks), WHITE,
+    "static", explode=(0, -40, 60))
+reg("Echelle_reperes", "Echelle - reperes 0, 60 (E1), 150 deg", Part.makeCompound(ticks_main), ORANGE,
+    "static", explode=(0, -40, 60))
+
+# ---------- 4.2 Bras mobile (repere local, axe a l'origine, theta = 0) --------------
+shaft = cylY(SHAFT_R, -34, 28, 0, 0)
+reg("Arbre_D8", "Arbre de sortie D8 (acier)", shaft, SILVER, "arm", rho=RHO_ST, kind="cyl",
+    explode=(0, 0, 160))
+
+hub = fuse(cylY(HUB_R, -HUB_W / 2, HUB_W / 2, 0, 0), box(0, HUB_LEN, -HUB_W / 2, HUB_W / 2, -HUB_R, HUB_R))
+hub = hub.cut(cylY(SHAFT_R, -HUB_W, HUB_W, 0, 0))                          # alesage D8
+hub = hub.cut(box(TUBE_X0, HUB_LEN + 1, -TUBE_W / 2, TUBE_W / 2, -TUBE_H / 2, TUBE_H / 2))  # logement tube
+hub = hub.cut(cylZ(2.0, 0, HUB_R + 2, 0, 0))                               # trou vis de pression
+reg("Moyeu", "Moyeu aluminium (D30, logement tube)", hub, GRAPH, "arm", rho=RHO_AL, kind="box",
+    explode=(0, 0, 160))
+reg("Vis_pression_M4", "Vis de pression M4", cylZ(1.95, 4, HUB_R + 1, 0, 0), DARKMETAL, "arm",
+    rho=RHO_ST, kind="cyl", explode=(0, 0, 185))
+
+tube = box(TUBE_X0, TUBE_X1, -TUBE_W / 2, TUBE_W / 2, -TUBE_H / 2, TUBE_H / 2) \
+    .cut(box(TUBE_X0 - 1, TUBE_X1 + 1, -(TUBE_W / 2 - TUBE_E), TUBE_W / 2 - TUBE_E,
+             -(TUBE_H / 2 - TUBE_E), TUBE_H / 2 - TUBE_E))
+reg("Tube_bras", "Tube aluminium 24x16x2,5 (bras)", tube, ORANGE, "arm", rho=RHO_AL, kind="box",
+    explode=(70, 0, 160))
+
+tool = box(TUBE_X1, TOOL_X1, -TUBE_W / 2, TUBE_W / 2, -TUBE_H / 2, TUBE_H / 2)
+for hx in (152.0, 172.0):
+    tool = tool.cut(cylY(2.2, -TUBE_W, TUBE_W, hx, 0))
+reg("Support_outil", "Support outil aluminium", tool, GRAPH, "arm", rho=RHO_AL, kind="box",
+    explode=(110, 0, 160))
+
+jaw_pts = [(TOOL_X1, -11.0), (L_ARM, -7.0), (L_ARM, 7.0), (TOOL_X1, 11.0)]
+jaws = Part.makeCompound([prism_xz(jaw_pts, 5.0, 8.0), prism_xz(jaw_pts, -8.0, -5.0)])
+reg("Doigts_pince", "Doigts de pince (outil)", jaws, SILVER, "arm", rho=RHO_AL, kind="box",
+    explode=(150, 0, 160))
+
+pointer = fuse(cylY(10.0, -34, -30, 0, 0), box(0, 45.0, -31.6, -29.2, -1.2, 1.2)) \
+    .cut(cylY(SHAFT_R, -40, -20, 0, 0))
+reg("Aiguille", "Collier + aiguille indicatrice", pointer, ORANGE, "arm", rho=RHO_AL, kind="box",
+    explode=(0, -120, 160))
+
+# =====================================================================
+# 5. DOCUMENT ET OBJETS
+# =====================================================================
+doc = App.newDocument(DOC_NAME)
+grp_static = doc.addObject("App::DocumentObjectGroup", "Structure_fixe")
+grp_static.Label = "Structure fixe"
+arm_part = doc.addObject("App::Part", "Bras_mobile")
+arm_part.Label = "Bras mobile (1 ddl)"
+
+
+def style(obj, color, transp=0):
+    if GUI and obj.ViewObject is not None:
+        try:
+            obj.ViewObject.ShapeColor = rgb(color)
+            obj.ViewObject.Transparency = int(transp)
+        except Exception:
+            pass
+
+
+def add_shape(name, label, shape, color, transp=0, container=None):
+    obj = doc.addObject("Part::Feature", name)
+    obj.Label = label
+    obj.Shape = shape
+    if container is not None:
+        container.addObject(obj)
+    style(obj, color, transp)
+    return obj
+
+
+for p in PARTS:
+    cont = grp_static if p["group"] == "static" else arm_part
+    p["obj"] = add_shape(p["name"], p["label"], p["shape"], p["color"], p["transp"], cont)
+
+doc.recompute()
+
+
+def arm_placement(theta_deg):
+    return Placement(Vector(0, 0, H_AXE), Rotation(Vector(0, -1, 0), theta_deg))
+
+
+def set_angle(theta_deg):
+    arm_part.Placement = arm_placement(theta_deg)
+
+
+set_angle(THETA_INIT)
+
+# ---------- Enveloppe de travail + positions fantomes -----------------------------
+grp_env = doc.addObject("App::DocumentObjectGroup", "Enveloppe_et_positions")
+grp_env.Label = "Enveloppe de travail et positions fantomes"
+env = moved(sector_xz(20.0, L_ARM, THETA_MIN, THETA_MAX, 0.3, 0.6), (0, 0, H_AXE))
+add_shape("Enveloppe_travail", "Enveloppe de travail 0-150 deg (rayon 200 mm)", env, SKY, 85, grp_env)
+arm_shapes = [p["shape"] for p in PARTS if p["group"] == "arm"]
+for ang in (0.0, 30.0, 120.0, 150.0):
+    ghost = moved(rot_theta(Part.makeCompound([s.copy() for s in arm_shapes]), ang), (0, 0, H_AXE))
+    add_shape("Fantome_%d" % int(ang), "Position fantome theta = %d deg" % int(ang), ghost, ORANGE, 78, grp_env)
+
+# ---------- Vue eclatee (theta = 0), masquee par defaut ----------------------------------
+grp_expl = doc.addObject("App::DocumentObjectGroup", "Vue_eclatee")
+grp_expl.Label = "Vue eclatee (theta = 0 deg)"
+EXPL_SHIFT = (-560.0, 0.0, 0.0)      # decalage lateral pour afficher a cote de l'assemblage
+for p in PARTS:
+    s = p["shape"].copy()
+    if p["group"] == "arm":
+        s.translate(Vector(0, 0, H_AXE))
+    s.translate(Vector(p["explode"][0] + EXPL_SHIFT[0], p["explode"][1] + EXPL_SHIFT[1],
+                       p["explode"][2] + EXPL_SHIFT[2]))
+    o = add_shape("Ecl_" + p["name"], p["label"], s, p["color"], p["transp"], grp_expl)
+    try:
+        o.Visibility = False
+    except Exception:
+        pass
+doc.recompute()
+
+# =====================================================================
+# 6. CALCULS PHYSIQUES A PARTIR DE LA CAO (coherence phases 3 / 4 / 5)
+# =====================================================================
+moving = []
+M_kg = 0.0
+Mx = 0.0
+J_bras = 0.0
+for p in PARTS:
+    if p["group"] != "arm":
+        continue
+    sh = p["shape"]
+    m = sh.Volume / 1000.0 * p["rho"] / 1000.0          # mm3 -> cm3 -> g -> kg
+    bb = sh.BoundBox
+    xcg = sh.CenterOfMass.x / 1000.0                     # m
+    if p["kind"] == "cyl":
+        icm = m * (bb.ZLength / 2000.0) ** 2 / 2.0
+    else:
+        icm = m * ((bb.XLength / 1000.0) ** 2 + (bb.ZLength / 1000.0) ** 2) / 12.0
+    J_bras += icm + m * xcg ** 2
+    M_kg += m
+    Mx += m * xcg
+    moving.append((p["label"], m * 1000.0, xcg * 1000.0))
+l_cg = Mx / M_kg                                         # m
+Tg_max = M_kg * G * l_cg                                 # N.m (theta = 0)
+
+# Phase 3 (modele ideal)
+J3 = PH3_M * PH3_L ** 2 / 3.0
+Tg3 = PH3_M * G * PH3_L / 2.0
+
+# Chaine moteur-reducteur (valeurs de sortie, L ~ 0)
+J_out = J_bras + N_RED ** 2 * JM
+K_out = N_RED * KT / R_IND                               # N.m/V
+b_el = N_RED ** 2 * KT * KE / R_IND
+b_vis = N_RED ** 2 * F_VIS
+b_eff = b_vis + b_el                                      # N.m.s/rad
+J_mot = JM + J_bras / N_RED ** 2
+tau_m = R_IND * J_mot / (R_IND * F_VIS + KT * KE)
+tau_e = L_IND / R_IND
+w_max = U_MAX / (KE * N_RED)                              # rad/s a vide, sortie
+T_stall = N_RED * KT * (U_MAX / R_IND) * ETA_RED          # N.m
+I_stall = U_MAX / R_IND
+m_eps = TD_PHASE4 / (G * L_ARM / 1000.0)                  # kg equivalent a Td sur 200 mm
+res_deg = 360.0 / (ENC_CPR_MOTOR * N_RED)
+U_hold = Tg_max / K_out                                   # V pour tenir le bras a theta = 0
+marge = T_stall / (Tg_max + TD_PHASE4)
+
+info("=" * 64)
+info(" COHERENCE PHASES 3-4-5 : valeurs calculees depuis la CAO")
+info("=" * 64)
+for (lab, mg, xc) in moving:
+    info("  %-40s m = %6.1f g   x_cg = %6.1f mm" % (lab, mg, xc))
+info("  Masse mobile m           = %.3f kg    (Phase 3 : %.3f)" % (M_kg, PH3_M))
+info("  Position du CG l_cg      = %.1f mm   (Phase 3 : %.1f)" % (l_cg * 1000, PH3_L * 500))
+info("  Inertie J_bras           = %.3e kg.m2 (Phase 3 : %.3e)" % (J_bras, J3))
+info("  Couple de gravite max    = %.3f N.m   (Phase 3 : %.3f)" % (Tg_max, Tg3))
+info("  J_out = J_bras + N2*Jm   = %.4f kg.m2" % J_out)
+info("  K = N*Kt/R               = %.3f N.m/V" % K_out)
+info("  b = N2*(f + Kt*Ke/R)     = %.3f N.m.s/rad" % b_eff)
+info("  tau_mecanique            = %.2f ms  (tau_e = %.2f ms)" % (tau_m * 1000, tau_e * 1000))
+info("  Vitesse a vide (sortie)  = %.2f rad/s = %.0f deg/s" % (w_max, math.degrees(w_max)))
+info("  Couple de blocage sortie = %.2f N.m (eta = %.2f), I_blocage = %.1f A" % (T_stall, ETA_RED, I_stall))
+info("  Marge de couple          = x %.0f  (vs gravite + Td)" % marge)
+info("  Resolution du codeur     = %.4f deg/comptage" % res_deg)
+info("  Tension de maintien      = %.2f V (gravite a theta = 0)" % U_hold)
+
+# Previsions de la phase 5 (formules (5)-(6) : wn, zeta) avec les gains G1..G4
+pred = []
+for (gname, kp, ki, kd) in GAINS:
+    wn = math.sqrt(K_out * kp / J_out)
+    zeta = (b_eff + K_out * kd) / (2.0 * math.sqrt(J_out * K_out * kp))
+    routh = (b_eff + K_out * kd) * K_out * kp > J_out * K_out * ki
+    pred.append((gname, kp, ki, kd, wn, zeta, routh))
+    info("  %-18s wn = %5.1f rad/s  zeta = %5.2f  Routh %s" % (gname, wn, zeta, "OK" if routh else "KO"))
+
+# ---------- Verifications geometriques aux butees -----------------------------------
+def arm_at(theta, names):
+    comp = Part.makeCompound([p["shape"].copy() for p in PARTS if p["name"] in names])
+    return moved(rot_theta(comp, theta), (0, 0, H_AXE))
+
+
+try:
+    moving_names = ("Moyeu", "Tube_bras", "Support_outil", "Doigts_pince")
+    obstacles = ("Plateau_base", "Boitier_elec", "Support_A", "Support_B", "Berceau_moteur",
+                 "Collier_moteur", "Reducteur", "Moteur_CC")
+    obst_shapes = [(p["name"], p["shape"]) for p in PARTS if p["name"] in obstacles]
+    info("-" * 64)
+    info(" VERIFICATIONS (distances minimales, mm)")
+    worst = 1e9
+    for th in (TH_LOW, THETA_MIN, 90.0, THETA_MAX, TH_HIGH):
+        comp = arm_at(th, moving_names)
+        dmin, who = 1e9, ""
+        for (nm, sh) in obst_shapes:
+            d = comp.distToShape(sh)[0]
+            if d < dmin:
+                dmin, who = d, nm
+        worst = min(worst, dmin)
+        info("  theta = %6.1f deg : %.1f mm  (plus proche : %s)" % (th, dmin, who))
+    if worst < 1.0:
+        warn("Collision ou contact < 1 mm detecte : verifier les dimensions.")
+    SH = dict((q["name"], q["shape"]) for q in PARTS)
+    c_low = arm_at(TH_LOW, ("Tube_bras",)).distToShape(SH["Manchon_butee_basse"])[0]
+    c_high = arm_at(TH_HIGH, ("Tube_bras",)).distToShape(SH["Manchon_butee_haute"])[0]
+    info("  contact tube/manchon : butee basse %.2f mm, butee haute %.2f mm (attendu ~ 0)" % (c_low, c_high))
+except Exception as ex:
+    warn("Verifications geometriques non realisees : %s" % ex)
+
+# =====================================================================
+# 7. TABLEURS : COHERENCE ET NOMENCLATURE (BOM)
+# =====================================================================
+def fmt(v, n=4):
+    return ("%." + str(n) + "g") % v
+
+
+try:
+    sh1 = doc.addObject("Spreadsheet::Sheet", "Coherence_phases")
+    sh1.Label = "Coherence phases 3-4-5"
+    rows = [
+        ("Grandeur", "Symbole", "Phase 3 (ideal)", "CAO (calcule)", "Unite / remarque"),
+        ("Longueur du bras", "l", fmt(PH3_L), fmt(L_ARM / 1000.0), "m  (axe -> extremite)"),
+        ("Masse mobile", "m", fmt(PH3_M), fmt(M_kg), "kg"),
+        ("Distance axe -> centre de gravite", "l_cg", fmt(PH3_L / 2.0), fmt(l_cg), "m  (Phase 2 : Tg = m g l sin)"),
+        ("Inertie du bras / axe", "J_bras", fmt(J3), fmt(J_bras), "kg.m2  (Phase 3 : m l2 / 3)"),
+        ("Couple de gravite maxi", "m g l_cg", fmt(Tg3), fmt(Tg_max), "N.m  (Phase 5 : m g l cos(theta))"),
+        ("Rapport de reduction", "N", fmt(N_RED), fmt(N_RED), "-"),
+        ("Inertie ramenee a la sortie", "J_out", fmt(J3 + N_RED ** 2 * JM), fmt(J_out), "kg.m2  -> J de la Phase 5"),
+        ("Gain moteur (sortie)", "K", fmt(K_out), fmt(K_out), "N.m/V -> K de la Phase 5 (L ~ 0)"),
+        ("Frottement equivalent (visqueux + f.c.e.m.)", "b", fmt(b_eff), fmt(b_eff), "N.m.s/rad -> b de la Phase 5"),
+        ("Constante de temps mecanique", "tau", "0.0088", fmt(tau_m), "s  (Phase 3 : 8,8 ms)"),
+        ("Constante de temps electrique", "tau_e", "0.0005", fmt(tau_e), "s  (L negligeable, hyp. H7)"),
+        ("Vitesse a vide en sortie", "w_max", "-", fmt(w_max), "rad/s  (Phase 4 : 5 rad/s)"),
+        ("Tension de saturation", "U_max", fmt(U_MAX), fmt(U_MAX), "V  (Phase 2)"),
+        ("Couple de blocage en sortie", "T_stall", "-", fmt(T_stall), "N.m  (rendement %.2f)" % ETA_RED),
+        ("Courant de blocage", "I_stall", "-", fmt(I_stall), "A  -> fusible / driver"),
+        ("Tension de maintien (gravite, theta = 0)", "U_hold", "-", fmt(U_hold), "V"),
+        ("Resolution angulaire du codeur", "q", "-", fmt(res_deg), "deg/comptage (%d CPR moteur)" % ENC_CPR_MOTOR),
+        ("Masse equivalente a Td = %.2f N.m" % TD_PHASE4, "m_eps", "-", fmt(m_eps), "kg place a 200 mm (essai E3)"),
+        ("Butees mecaniques", "theta_stop", "-", "%.0f / %.0f" % (TH_LOW, TH_HIGH), "deg  (course utile %.0f -> %.0f)" % (THETA_MIN, THETA_MAX)),
+        ("", "", "", "", ""),
+        ("Previsions Phase 5 (modele CAO)", "Kp", "Kd", "wn (rad/s)", "zeta"),
+    ]
+    for (gname, kp, ki, kd, wn, zeta, routh) in pred:
+        rows.append((gname, fmt(kp), fmt(kd), fmt(wn), fmt(zeta) + ("" if routh else "  (Routh KO)")))
+    for r_i, row in enumerate(rows, start=1):
+        for c_i, val in enumerate(row):
+            sh1.set("%s%d" % ("ABCDE"[c_i], r_i), str(val))
+    sh1.setColumnWidth("A", 330)
+    for col in "BCDE":
+        sh1.setColumnWidth(col, 150)
+    sh1.setColumnWidth("E", 260)
+
+    sh2 = doc.addObject("Spreadsheet::Sheet", "BOM")
+    sh2.Label = "Nomenclature BOM"
+    bom = [
+        ("Ref.", "Designation", "Qte", "Fonction", "Alim./tension", "Prix indic. (EUR)", "Source / remarque"),
+        ("B01", "Plateau de base Al 6061 230x180x10", "1", "Support general", "-", "20", "decoupe atelier (estimation)"),
+        ("B02", "Supports Al 6061 110x8 (A et B)", "2", "Guidage et fixation moteur", "-", "25", "decoupe atelier (estimation)"),
+        ("B03", "Motoreducteur 12 V, 50:1, codeur 64 CPR (type 37D)", "1", "Actionneur + capteur de position", "12 V DC", "45", "a verifier avec Kt = 0,05 N.m/A"),
+        ("B04", "Arbre acier D8, L = 62 mm", "1", "Arbre de sortie", "-", "3", "catalogue"),
+        ("B05", "Roulement 608-2Z (8x22x7)", "1", "Palier cote support B", "-", "2", "catalogue"),
+        ("B06", "Moyeu aluminium D30 usine", "1", "Liaison arbre / bras", "-", "8", "usinage"),
+        ("B07", "Tube Al 24x16x2,5, L = 126 mm", "1", "Bras", "-", "5", "catalogue"),
+        ("B08", "Support outil + doigts de pince", "1", "Interface outil", "-", "10", "usinage"),
+        ("B09", "Collier + aiguille indicatrice", "1", "Lecture de l'angle", "-", "3", "usinage"),
+        ("B10", "Axe de butee D8 + manchon caoutchouc D10", "2", "Butees mecaniques -5 / 155 deg", "-", "4", "catalogue"),
+        ("B11", "Vis M3x16 (fixation reducteur)", "6", "Fixation", "-", "2", "catalogue"),
+        ("B12", "Vis de pression M4", "1", "Blocage du moyeu", "-", "0.5", "catalogue"),
+        ("B13", "Berceau + collier moteur, vis M4x30", "1", "Maintien du moteur", "-", "8", "usinage"),
+        ("B14", "Boitier electronique 70x60x30", "1", "Protection electronique", "-", "8", "catalogue"),
+        ("B15", "Pont en H (type BTS7960)", "1", "Etage de puissance", "12 V / 6 A", "10", "a dimensionner (I blocage 6 A)"),
+        ("B16", "Microcontroleur (Nucleo / Arduino)", "1", "Loi de commande PID", "5 V / 3,3 V", "15", "catalogue"),
+        ("B17", "Alimentation 12 V / 6 A", "1", "Source d'energie", "230 V -> 12 V", "18", "catalogue"),
+        ("B18", "Fusible 5 A temporise + porte-fusible", "1", "Protection surintensite", "12 V", "3", "catalogue"),
+        ("B19", "Arret d'urgence D22 (contact NF)", "1", "Securite", "12 V", "6", "catalogue"),
+        ("B20", "Bornier + connecteur alimentation", "1", "Cablage", "12 V", "2", "catalogue"),
+        ("B21", "Pieds caoutchouc", "4", "Maintien au sol", "-", "3", "catalogue"),
+        ("B22", "Visserie M4x12 (supports -> plateau)", "6", "Fixation", "-", "2", "catalogue"),
+        ("", "TOTAL indicatif (estimation, a verifier)", "", "", "", "=sum(F2:F23)", ""),
+    ]
+    for r_i, row in enumerate(bom, start=1):
+        for c_i, val in enumerate(row):
+            sh2.set("%s%d" % ("ABCDEFG"[c_i], r_i), str(val))
+    for col, w in zip("ABCDEFG", (60, 330, 50, 260, 120, 120, 260)):
+        sh2.setColumnWidth(col, w)
+    doc.recompute()
+except Exception as ex:
+    warn("Tableurs non crees : %s" % ex)
+
+# =====================================================================
+# 8. COTES ET ANNOTATIONS (Draft)
+# =====================================================================
+try:
+    import Draft
+    grp_dim = doc.addObject("App::DocumentObjectGroup", "Cotes")
+    grp_dim.Label = "Cotes"
+    mk = getattr(Draft, "make_linear_dimension", None) or getattr(Draft, "makeDimension")
+
+    def dim(p1, p2, pt):
+        d = mk(Vector(*p1), Vector(*p2), Vector(*pt))
+        grp_dim.addObject(d)
+        if GUI and d.ViewObject is not None:
+            for prop, val in (("FontSize", 6), ("ArrowSize", 3)):
+                try:
+                    setattr(d.ViewObject, prop, val)
+                except Exception:
+                    pass
+        return d
+
+    dim((0, YB0 - 0.6, 0), (0, YB0 - 0.6, H_AXE), (-75, YB0 - 0.6, H_AXE / 2))             # hauteur de l'axe
+    dim((-90, -50, -10), (140, -50, -10), (25, -68, -10))                                 # longueur du plateau
+    dim((140, -50, -10), (140, 130, -10), (158, 40, -10))                                 # largeur du plateau
+    dim((0, YB0, H_AXE + 62), (0, YA1, H_AXE + 62), (0, 0, H_AXE + 75))                   # largeur des supports
+    dim((0, 0, H_AXE), (L_ARM, 0, H_AXE), (L_ARM / 2.0, 0, H_AXE - 62))                  # longueur du bras (theta = 0)
+    dim((0, YB0, H_AXE - PL_R), (0, YB0, H_AXE + PL_R), (-70, YB0, H_AXE))                # diametre des supports
+    try:
+        mt = getattr(Draft, "make_text", None) or getattr(Draft, "makeText")
+        mt(["theta_min = %.0f deg" % THETA_MIN], Vector(L_ARM + 10, 0, H_AXE - 4))
+        mt(["theta_max = %.0f deg (butee %.0f)" % (THETA_MAX, TH_HIGH)],
+           Vector(-L_ARM * math.cos(math.radians(30)) - 70, 0, H_AXE + L_ARM * 0.5 + 12))
+    except Exception as ex:
+        warn("Annotations texte ignorees : %s" % ex)
+    doc.recompute()
+except Exception as ex:
+    warn("Cotes Draft non creees : %s" % ex)
+
+# =====================================================================
+# 8b. SCHEMA ELECTRIQUE D'ARCHITECTURE (plan XZ, a gauche de la scene)
+# =====================================================================
+SCH_OFF = (-1900.0, 0.0, 40.0)
+grp_sch = doc.addObject("App::DocumentObjectGroup", "Schema_electrique")
+grp_sch.Label = "Schema electrique (Phase 6)"
+
+
+def sp(u, v):
+    return Vector(SCH_OFF[0] + u, SCH_OFF[1], SCH_OFF[2] + v)
+
+
+def sch_style(obj, line_color, width=1.0):
+    if GUI and obj.ViewObject is not None:
+        try:
+            obj.ViewObject.LineColor = rgb(line_color)
+            obj.ViewObject.LineWidth = width
+        except Exception:
+            pass
+
+
+def sch_text(lines, u, v, size=7.0, color=NAVY, justification="Center"):
+    try:
+        import Draft
+        place = Placement(sp(u, v), Rotation(Vector(1, 0, 0), 90))
+        try:
+            t = Draft.make_text(lines, place)
+        except Exception:
+            t = Draft.make_text(lines, sp(u, v))
+        grp_sch.addObject(t)
+        if GUI and t.ViewObject is not None:
+            for prop, val in (("FontSize", size), ("TextColor", rgb(color)),
+                              ("Justification", justification)):
+                try:
+                    setattr(t.ViewObject, prop, val)
+                except Exception:
+                    pass
+        return t
+    except Exception as ex:
+        warn("Texte du schema ignore : %s" % ex)
+        return None
+
+
+def sch_block(lines, u, v, w=110.0, h=56.0, fill=(240, 248, 255), line=NAVY):
+    pts = [sp(u - w / 2, v - h / 2), sp(u + w / 2, v - h / 2),
+           sp(u + w / 2, v + h / 2), sp(u - w / 2, v + h / 2)]
+    pts.append(pts[0])
+    face = Part.Face(Part.makePolygon(pts))
+    o = add_shape("Sch_bloc", " / ".join(lines), face, fill, 0, grp_sch)
+    sch_style(o, line, 2.0)
+    sch_text(lines, u, v + (len(lines) - 1) * 4.2 - 2.5, size=7.0, color=NAVY)
+    return o
+
+
+def sch_link(pts, color, width=2.0, arrow=True, label=None, label_pos=None):
+    vecs = [sp(a, b) for (a, b) in pts]
+    shapes = [Part.makePolygon(vecs)]
+    if arrow:
+        (u0, v0), (u1, v1) = pts[-2], pts[-1]
+        du, dv = u1 - u0, v1 - v0
+        n = math.hypot(du, dv)
+        du, dv = du / n, dv / n
+        bx, bz = u1 - 9.0 * du, v1 - 9.0 * dv
+        px, pz = -dv * 4.0, du * 4.0
+        tri = [sp(u1, v1), sp(bx + px, bz + pz), sp(bx - px, bz - pz), sp(u1, v1)]
+        shapes.append(Part.Face(Part.makePolygon(tri)))
+    o = add_shape("Sch_lien", label or "lien", Part.makeCompound(shapes), color, 0, grp_sch)
+    sch_style(o, color, width)
+    if label and label_pos:
+        sch_text([label], label_pos[0], label_pos[1], size=6.0, color=color)
+    return o
+
+
+C_PWR = (205, 20, 30)      # 12 V puissance
+C_5V = (235, 120, 0)       # 5 V
+C_SIG = (30, 90, 200)      # signaux
+C_GND = (30, 30, 30)       # masse
+
+try:
+    # zone puissance (contour)
+    zone = [sp(10, 255), sp(830, 255), sp(830, 345), sp(10, 345), sp(10, 255)]
+    zo = add_shape("Sch_zone_puissance", "Zone puissance", Part.makePolygon(zone), C_PWR, 0, grp_sch)
+    sch_style(zo, C_PWR, 1.0)
+    sch_text(["Circuit de puissance 12 V (I blocage = %.1f A)" % I_stall], 420, 350, size=6.0, color=C_PWR)
+
+    # chaine de puissance
+    sch_block(["Reseau", "230 V AC"], 70, 300)
+    sch_block(["Alimentation", "12 V / 6 A"], 210, 300)
+    sch_block(["Fusible 5 A", "temporise"], 350, 300)
+    sch_block(["Arret d'urgence", "(contact NF)"], 490, 300)
+    sch_block(["Pont en H", "(type BTS7960)"], 630, 300)
+    sch_block(["Moteur CC 12 V", "Kt = 0,05 N.m/A"], 770, 300)
+    for (a, b) in ((125, 155), (265, 295), (405, 435), (545, 575), (685, 715)):
+        sch_link([(a, 300), (b, 300)], C_PWR, 3.0)
+    sch_link([(420, 300), (420, 215), (350, 215), (350, 176)], C_PWR, 2.0, True, "+12 V", (385, 222))
+
+    # electronique de commande
+    sch_block(["Convertisseur", "12 V -> 5 V"], 350, 150, h=52.0)
+    sch_block(["Microcontroleur", "(Nucleo / Arduino)", "PID + anti-windup"], 490, 150, h=90.0)
+    sch_block(["Codeur magnetique", "64 CPR (sur moteur)"], 770, 150)
+    sch_link([(405, 150), (435, 150)], C_5V, 2.0, True, "+5 V", (420, 158))
+    sch_link([(490, 272), (490, 195)], C_SIG, 2.0, True, "etat ARU", (520, 232))
+    sch_link([(545, 165), (630, 165), (630, 272)], C_SIG, 2.0, True, "PWM, DIR, EN", (588, 172))
+    sch_link([(715, 135), (545, 135)], C_SIG, 2.0, True, "A, B (+5 V, GND)", (630, 124))
+    sch_link([(770, 272), (770, 178)], (120, 120, 120), 2.0, False, "arbre moteur", (810, 225))
+
+    # masse commune
+    sch_link([(70, 60), (770, 60)], C_GND, 3.0, False)
+    sch_text(["Masse commune 0 V (point etoile)"], 420, 45, size=6.0, color=C_GND)
+    for (su, sv) in ((210, 272), (350, 124), (490, 105), (770, 122)):
+        sch_link([(su, sv), (su, 60)], C_GND, 1.5, False)
+
+    # titre, legende, notes
+    sch_text(["SCHEMA ELECTRIQUE D'ARCHITECTURE - SUJET 34 (Phase 6)"], 420, 395, size=11.0, color=NAVY)
+    sch_text(["Rouge : 12 V puissance   Orange : 5 V   Bleu : signaux   Noir : masse"], 420, 378,
+             size=6.0, color=GRAPH)
+    notes = [
+        "1) L'arret d'urgence coupe la puissance du pont en H ; son etat est lu par le microcontroleur (inhibition de la PWM).",
+        "2) Fusible 5 A temporise contre les courts-circuits ; limitation de courant a 4 A (driver / logiciel) car I blocage = %.1f A." % I_stall,
+        "3) Umax = %.0f V (saturation de la Phase 2) ; tension de maintien contre la gravite a theta = 0 : %.2f V." % (U_MAX, U_hold),
+        "4) Le codeur mesure theta (resolution %.4f deg) ; butees logicielles 0 - 150 deg, butees mecaniques %.0f / %.0f deg." % (res_deg, TH_LOW, TH_HIGH),
+    ]
+    for i, txt in enumerate(notes):
+        sch_text([txt], 420, 22 - 12 * i, size=5.5, color=GRAPH)
+except Exception as ex:
+    warn("Schema electrique incomplet : %s" % ex)
+doc.recompute()
+
+# =====================================================================
+# 8c. ASSEMBLAGE, FABRICATION, SECURITE, RECETTE (tableur)
+# =====================================================================
+try:
+    asm = [
+        ("TITRE", "Principe d'assemblage (ordre de montage)", "Pieces / reperes", "Controle"),
+        ("1", "Poser les pieds, visser les supports A et B sur le plateau (6 vis M4x12 par le dessous)", "B01, B02, B21, B22", "Entre-plaques %.0f mm, supports perpendiculaires au plateau" % GAP),
+        ("2", "Emmancher le roulement 608 dans le support B", "B05", "Bague interieure libre sur l'arbre"),
+        ("3", "Monter le berceau, poser le motoreducteur (centrage D12 dans le support A), 6 vis M3x16 cote interieur, serrer le collier", "B03, B11, B13", "Axe de l'arbre a H = %.0f mm du plateau" % H_AXE),
+        ("4", "Centrer le moyeu entre les supports et le bloquer sur l'arbre (vis de pression M4, prevoir un meplat sur l'arbre D8)", "B04, B06, B12", "Jeu axial de 10 mm de chaque cote"),
+        ("5", "Emmancher le tube dans le moyeu (12 mm), fixer le support outil et les doigts", "B07, B08", "Longueur axe -> extremite = %.0f mm" % L_ARM),
+        ("6", "Monter le collier et l'aiguille cote support B, regler le zero (bras horizontal = repere 0 deg)", "B09", "Aiguille sur le repere orange 0 deg"),
+        ("7", "Installer les axes de butee et leurs manchons (positions %.1f et %.1f deg)" % (PHI_LOW, PHI_HIGH), "B10", "Contact tube / manchon a %.0f et %.0f deg" % (TH_LOW, TH_HIGH)),
+        ("8", "Fixer dans le boitier : pont en H + radiateur, microcontroleur, bornier, fusible, arret d'urgence ; cabler HORS TENSION", "B14 a B20", "Cables de puissance separes des signaux du codeur"),
+        ("9", "Essais a vide : alimentation limitee a 1 A, mouvement lent, verification des butees logicielles puis de l'arret d'urgence", "-", "Aucune butee mecanique touchee en fonctionnement normal"),
+        ("TITRE", "Fabrication (usinage)", "Procede", "Tolerance / remarque"),
+        ("F1", "Plateau de base 230x180x10 : decoupe, 4 trous D5,5, arrondis R8", "Decoupe + percage", "Planeite 0,2 mm"),
+        ("F2", "Supports A/B : decoupe R55, alesages D22 (palier) et D12,4 (centrage), 2 trous D8 (butees), 6 trous D3,4 (support A)", "Jet d'eau / laser + alesage", "D22 H7 pour le roulement"),
+        ("F3", "Moyeu D30x20 : tournage, alesage D8 H7, logement 24x16, trou M4", "Tour + fraiseuse", "Perpendicularite alesage / logement 0,1 mm"),
+        ("F4", "Tube 24x16x2,5 : coupe a 126 mm", "Scie", "Ebavurer"),
+        ("F5", "Aiguille et collier : decoupe, alesage D8", "Decoupe + percage", "-"),
+        ("TITRE", "Points critiques de securite", "Mesure", "Valeur"),
+        ("S1", "Arret d'urgence accessible, teste avant chaque session", "Coupe la puissance du pont en H", "Contact NF"),
+        ("S2", "Butees logicielles avant butees mecaniques", "Course utile %.0f - %.0f deg" % (THETA_MIN, THETA_MAX), "Butees mecaniques %.0f / %.0f deg" % (TH_LOW, TH_HIGH)),
+        ("S3", "Courant de blocage superieur au calibre du fusible", "Limitation de courant driver / logiciel", "I blocage %.1f A, limite 4 A, fusible 5 A" % I_stall),
+        ("S4", "Zone de balayage a garder libre (enveloppe bleue)", "Rayon %.0f mm, secteur %.0f - %.0f deg" % (L_ARM, THETA_MIN, THETA_MAX), "Aucune main dans l'enveloppe sous tension"),
+        ("S5", "Chute du bras a la coupure (gravite)", "Le bras retombe vers la butee basse", "Couple de gravite max %.2f N.m" % Tg_max),
+        ("S6", "Pincement bras / butees / supports", "Manchons caoutchouc, jeu de 10 mm bras-supports", "-"),
+        ("S7", "Masse commune et blindage du codeur", "Point etoile, cables separes", "-"),
+        ("S8", "Premier essai sans outil et a vitesse reduite", "Tension limitee a 3 V", "-"),
+        ("TITRE", "Recette (liens avec les essais de la Phase 5)", "Consigne / condition", "Critere"),
+        ("E1", "Echelon 0 -> 60 deg", "Gains retenus", "Erreur statique, t5 %, depassement, umax"),
+        ("E2", "Changement 30 -> 120 -> 60 deg", "Avec / sans anti-windup", "Respect de la butee a 150 deg"),
+        ("E3", "Perturbation Td = %.2f N.m" % TD_PHASE4, "Masse de %.0f g a 200 mm" % (m_eps * 1000), "Rejet avec integrateur"),
+        ("E4", "Parametres modifies (J x1,5, b x0,5, m x1,3, K x0,85)", "Regulateur inchange", "Marge restante au cahier des charges"),
+    ]
+    sh3 = doc.addObject("Spreadsheet::Sheet", "Assemblage_securite")
+    sh3.Label = "Assemblage, fabrication, securite"
+    for r_i, row in enumerate(asm, start=1):
+        for c_i, val in enumerate(row):
+            txt = "Etape" if (val == "TITRE") else str(val)
+            sh3.set("%s%d" % ("ABCD"[c_i], r_i), txt)
+    for col, w in zip("ABCD", (60, 620, 330, 380)):
+        sh3.setColumnWidth(col, w)
+    doc.recompute()
+except Exception as ex:
+    warn("Tableur assemblage non cree : %s" % ex)
+
+# =====================================================================
+# 8d. PLAN 2D (TechDraw) : vues de face, dessus, cote et isometrique
+# =====================================================================
+try:
+    import TechDraw
+    plan_shapes = [p["shape"].copy() for p in PARTS if p["group"] == "static"]
+    plan_shapes += [moved(p["shape"], (0, 0, H_AXE)) for p in PARTS if p["group"] == "arm"]
+    plan = add_shape("Assemblage_plan", "Assemblage theta = 0 (source des vues 2D)",
+                     Part.makeCompound(plan_shapes), GRAPH, 0, None)
+    plan.Visibility = False
+    page = doc.addObject("TechDraw::DrawPage", "Plan_2D")
+    page.Label = "Plan 2D de l'assemblage"
+    tmpl = doc.addObject("TechDraw::DrawSVGTemplate", "Cartouche")
+    tmpl.Template = os.path.join(App.getResourceDir(), "Mod", "TechDraw", "Templates", "A3_Landscape_blank.svg")
+    page.Template = tmpl
+    for (vname, direction, vx, vy, sc) in (("Vue_face", (0, -1, 0), 130.0, 215.0, 0.5),
+                                           ("Vue_dessus", (0, 0, 1), 130.0, 100.0, 0.5),
+                                           ("Vue_cote", (1, 0, 0), 330.0, 215.0, 0.5),
+                                           ("Vue_iso", (1, -1, 1), 330.0, 100.0, 0.35)):
+        v = doc.addObject("TechDraw::DrawViewPart", vname)
+        page.addView(v)
+        v.Source = [plan]
+        v.Direction = Vector(direction[0], direction[1], direction[2])
+        v.X = vx
+        v.Y = vy
+        v.Scale = sc
+    doc.recompute()
+except Exception as ex:
+    warn("Plan 2D TechDraw non cree : %s" % ex)
+
+# =====================================================================
+# 9. SAUVEGARDE, EXPORTS ET AFFICHAGE
+# =====================================================================
+if EXPORT_FILES:
+    try:
+        import csv
+        for fname, table in (("BOM_sujet34.csv", globals().get("bom")), ("Assemblage_securite_sujet34.csv", globals().get("asm"))):
+            if table:
+                with open(os.path.join(OUT_DIR, fname), "w", newline="", encoding="utf-8-sig") as fh:
+                    csv.writer(fh, delimiter=";").writerows(table)
+                info("CSV : %s" % os.path.join(OUT_DIR, fname))
+    except Exception as ex:
+        warn("Export CSV impossible : %s" % ex)
+    try:
+        import importSVG
+        importSVG.export(list(grp_sch.Group), os.path.join(OUT_DIR, "Schema_electrique_sujet34.svg"))
+        info("SVG : %s" % os.path.join(OUT_DIR, "Schema_electrique_sujet34.svg"))
+    except Exception as ex:
+        warn("Export SVG du schema impossible : %s" % ex)
+    try:
+        doc.saveAs(os.path.join(OUT_DIR, DOC_NAME + ".FCStd"))
+        info("Document enregistre : %s" % os.path.join(OUT_DIR, DOC_NAME + ".FCStd"))
+    except Exception as ex:
+        warn("Enregistrement FCStd impossible : %s" % ex)
+    try:
+        import Import
+        objs = [p["obj"] for p in PARTS]
+        Import.export(objs, os.path.join(OUT_DIR, DOC_NAME + ".step"))
+        info("Export STEP : %s" % os.path.join(OUT_DIR, DOC_NAME + ".step"))
+    except Exception as ex:
+        warn("Export STEP impossible : %s" % ex)
+
+if GUI:
+    try:
+        Gui.activeDocument().activeView().viewIsometric()
+        Gui.Selection.clearSelection()
+        for o in list(grp_static.Group) + [arm_part]:
+            Gui.Selection.addSelection(o)
+        Gui.SendMsgToActiveView("ViewSelection")
+        Gui.Selection.clearSelection()
+    except Exception:
+        pass
+    if ANIMATE:
+        try:
+            seq, steps = (0.0, THETA_MAX, THETA_INIT), 40
+            cur = seq[0]
+            for target in seq[1:]:
+                for i in range(1, steps + 1):
+                    set_angle(cur + (target - cur) * i / float(steps))
+                    Gui.updateGui()
+                    time.sleep(0.015)
+                cur = target
+        except Exception as ex:
+            warn("Animation interrompue : %s" % ex)
+
+info("Termine : bras a theta = %.0f deg. Vue eclatee : groupe 'Vue eclatee' (masque) -> le selectionner puis Espace. Schema electrique : groupe 'Schema electrique' (a gauche, vue de face). Plan 2D : page 'Plan 2D'." % THETA_INIT)
