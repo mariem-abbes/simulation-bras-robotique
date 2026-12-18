@@ -9,6 +9,7 @@ Mini-projet de 1re année du cycle ingénieur **Génie Informatique Industrielle
 | **Période** | du 2 novembre au 17 décembre 2026 |
 | **Version finale** | tag `v1.0` (release contenant le rapport final) |
 | **Rapport final** | `docs/Rapport_final_Sujet34.pdf` |
+| **Suivi de projet** | [GitHub Projects – Suivi Sujet 34](https://github.com/users/douaarous/projects/1) |
 
 > ⚠️ Tous les résultats de ce dépôt sont des **simulations numériques**. Les paramètres sont des valeurs de travail, non identifiées sur un banc réel.
 
